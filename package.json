@@ -1,0 +1,49 @@
+{
+  "name": "dsh-plugin-auto-updater",
+  "version": "0.2.0",
+  "description": "Timed plugin auto-updates for a DeepSeek Harness profile, driven by dsh-market's public update API, with an in-app interval setting",
+  "type": "module",
+  "main": "./lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./client": "./client/client.js"
+  },
+  "files": [
+    "lib",
+    "client",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": []
+    }
+  },
+  "scripts": {
+    "test": "node test/smoke.mjs && node test/routes.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "keywords": [
+    "dsh",
+    "deepseek-harness",
+    "plugin",
+    "auto-update",
+    "dsh-market"
+  ],
+  "license": "MIT",
+  "author": "shaufo",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/shaufo/dsh-plugin-auto-updater.git"
+  },
+  "homepage": "https://github.com/shaufo/dsh-plugin-auto-updater#readme",
+  "bugs": {
+    "url": "https://github.com/shaufo/dsh-plugin-auto-updater/issues"
+  }
+}

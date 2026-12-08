@@ -1,0 +1,23 @@
+# dsh-plugin-auto-updater bundle patch: inserts this plugin into a profile's
+# layer stack. Install with a path spec, for example:
+#
+#   dsh plugin --profile desktop add file:D:/path/to/dsh-plugin-auto-updater
+#
+# The row references the package by name, so pnpm's node_modules entry is what
+# the loader resolves. Every owned key is restated here with its default, so a
+# later layer can override one value and keep the rest.
+- insert:
+    - id: auto-updater
+      name: dsh-plugin-auto-updater
+      config:
+        enabled: true
+        autoApply: true
+        onStart: true
+        intervalMinutes: 180
+        startDelaySeconds: 45
+        maxPerRound: 10
+        force: true
+        retryAfterMinutes: 360
+        operationTimeoutMinutes: 20
+        marketBase: ''
+        exclude: []
