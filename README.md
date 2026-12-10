@@ -58,13 +58,40 @@ dsh plugin --profile desktop add file:D:/path/to/dsh-plugin-auto-updater
 | `startDelaySeconds` | `45` | 启动后第一轮延迟，给市场挂载留时间 |
 | `intervalMinutes` | `180` | 轮询间隔默认值；设置界面保存的值优先 |
 | `maxPerRound` | `10` | 每轮最多发起几个，其余顺延 |
-| `force` | `true` | 是否让市场跳过发布龄等待 |
+| `force` | `false` | 只在回退到公开 v1 接口时生效；见下文「更新路径」 |
 | `retryAfterMinutes` | `360` | 失败的包多久后再试（冷却） |
 | `operationTimeoutMinutes` | `20` | 单个更新最长跟多久 |
 | `marketBase` | `''` | 留空 = 用本进程 webServer 的端口（推荐） |
-| `exclude` | `[]` | 精确名、`@scope/*`、`foo*` 都支持 |
+| `exclude` | `['dshmarket', 'dsh-plugin-auto-updater']` | 精确名、`@scope/*`、`foo*` 都支持；两个默认项始终保留 |
+| `restartWhenIdle` | `false` | 更新需要重启、且没有 Agent 在跑时，自动重启 DSH |
+| `restartDelaySeconds` | `20` | 决定重启后留给界面的时间 |
+| `restartRequireIdleAgents` | `true` | 有任何 Agent `running` 就不重启 |
+| `restartCommand` | `''` | 留空 = 内置 Windows 助手；其他平台填重启命令 |
 
-想某个插件永远别被自动升：`exclude: ["dsh-free-search", "@copylee/*"]`。
+想某个插件永远别被自动升：`exclude: ["dsh-free-search", "@copylee/*"]`。市场自身和本插件自己永远在排除表里——替换掉正在跑更新的那个组件之后，它没法再重启宿主。
+
+## 更新路径
+
+两段式，优先走市场自己用的那份列表：
+
+| 步骤 | 接口 | 说明 |
+| --- | --- | --- |
+| 取可安装目标 | `GET /dsh-market/updates?force=1` | 同一份 UI 数据，带 `eligibleVersion`（已过发布龄的成熟版本） |
+| 安装成熟版本 | `POST /dsh-market/update` `{ name, eligibleVersion }` | 同步返回结果；`409 staleTarget` 表示目标被重算了，按「等待」处理 |
+| 回退路径 | `POST /dsh-market/api/v1/updates` | 宿主没提供上面两个内部路由时（例如纯 `dsh web` 部署）才用 |
+
+市场页面显示「有新版本」但新版本还在发布龄等待期时，插件会把它标成 `held` 并记下成熟时间，**不写失败冷却**，到点后的第一轮自然装上。`force` 只作用于回退路径：公开 v1 不转发 `eligibleVersion`，`force: true` 会把市场唯一的目标钉掐掉，所以默认关闭。
+
+## 空闲时自动重启
+
+`restartWhenIdle: true` 时，如果某轮更新返回 `restartRequired`（市场提示重启才能跑新代码），且：
+
+- 宿主 `ctx.get('agents')` 列出的 Agent 没有一个是 `running`；
+- 距离上次由本插件发起的重启超过 10 分钟；
+
+就按下 `restartDelaySeconds` 延迟重启。Windows 上内置助手会：先 `CloseMainWindow()` 让窗口正常退出（30 秒不退再强制结束），然后 `Start-Process` 同一个可执行文件；进程在后台、与宿主无关，所以宿主被替换后它仍会执行。其他平台或需要自定义时填 `restartCommand`。
+
+安全边界：宿主没有 `agents` 服务（无法证明空闲）时默认**不重启**；需要强制可把 `restartRequireIdleAgents` 设成 `false`。重启会结束所有窗口会话，所以这个开关默认关闭。
 
 ## 文件
 
@@ -72,13 +99,13 @@ dsh plugin --profile desktop add file:D:/path/to/dsh-plugin-auto-updater
 - 状态（上轮结果 + 失败冷却表）：`~/.dsh/auto-updater/state.json`
 - 设置（间隔）：`~/.dsh/auto-updater/settings.json`
 - 代码：`lib/core.js`（纯逻辑、可测）、`lib/prefs.js`（间隔选项与读写）、`lib/page.js` + `lib/routes.js`（设置页与 JSON API）、`lib/index.js`（cordis 接线、定时器、状态工具）、`client/client.js`（设置界面的前端半侧，免构建）
-- 测试：`node test/smoke.mjs`（对假市场跑真实请求形状，21 项检查）、`node test/routes.mjs`（起真 HTTP 服务打三个端点，13 项检查）
+- 测试：`node test/smoke.mjs`（对假市场跑真实请求形状，38 项检查）、`node test/routes.mjs`（起真 HTTP 服务打三个端点，13 项检查）
 
 ## 行为细节
 
 - 市场同一时刻只允许一个安装操作，所以是**串行**的：拿到 `OPERATION_BUSY` 就停本轮、剩下的等下一轮，不会猛敲。
-- 更新完市场会告诉 `restartRequired`；需要重启才能跑新代码的会在日志里标出来。
-- 失败的包进入冷却（默认 6 小时），不再每轮重试；冷却表在 `state.json` 里，可以手工删。
+- 更新完市场会告诉 `restartRequired`；需要重启才能跑新代码的会在日志里标出来，`restartWhenIdle` 打开时随后自动重启。
+- 失败的包进入冷却（默认 6 小时），不再每轮重试；冷却表在 `state.json` 里，可以手工删。发布龄等待（`held`）不算失败，不写冷却。
 - 市场的更新操作本身带 rollback（`outcome.rollback.available`），本插件不自动回滚——只如实记录。
 
 ## 排错
@@ -90,7 +117,7 @@ dsh plugin --profile desktop add file:D:/path/to/dsh-plugin-auto-updater
 ## 开发
 
 ```bash
-npm test          # smoke（21 项）+ routes（13 项），不需要 DSH 宿主
+npm test          # smoke（38 项）+ routes（13 项），不需要 DSH 宿主
 ```
 
 ## 许可

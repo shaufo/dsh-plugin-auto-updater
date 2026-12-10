@@ -8,7 +8,7 @@
  * without installing anything.
  */
 import { createServer } from 'node:http'
-import { runRound } from '../lib/core.js'
+import { restartDecision, runRound } from '../lib/core.js'
 
 const targets = {
   'aa-plugin': { to: '1.0.1', result: 'ok', restartRequired: true },
@@ -200,6 +200,94 @@ const cfg = {
   check('missing base is reported', typeof offline.error === 'string' && offline.error.includes('no market base url'), offline.error)
   const unreachable = await runRound({ base: 'http://127.0.0.1:1', cfg, state: {}, sleep: async () => {}, now: Date.now })
   check('unreachable market is reported', typeof unreachable.error === 'string' && unreachable.error.startsWith('summary failed'), unreachable.error)
+}
+
+// Round 5: the internal market routes. A package with a mature target installs
+// exactly that version; a held package is reported and never cooled down; a
+// stale pin comes back as a hold, not a failure.
+function makeInternalMarket() {
+  const market = { posts: [], eligible: '1.0.1', listedEligible: '1.0.1' }
+  const updates = () => ({
+    'aa-plugin': { latest: '1.0.3', eligibleVersion: market.listedEligible ?? market.eligible, updateAvailable: true },
+    'bb-plugin': { latest: '2.0.5', eligibleVersion: null, updateAvailable: true, heldUpdate: { latest: '2.0.5', until: '2026-12-20T00:00:00.000Z' } },
+  })
+  const send = (response, status, payload) => {
+    response.writeHead(status, { 'content-type': 'application/json' })
+    response.end(JSON.stringify(payload))
+  }
+  const server = createServer((request, response) => {
+    const url = new URL(request.url ?? '/', 'http://127.0.0.1')
+    if (request.method === 'GET' && url.pathname === '/dsh-market/api/v1/updates/summary') {
+      return send(response, 200, {
+        checked: 4,
+        updatable: 2,
+        packages: [
+          { name: 'aa-plugin', source: 'npm', installedVersion: '1.0.0', latestVersion: '1.0.3' },
+          { name: 'bb-plugin', source: 'npm', installedVersion: '2.0.0', latestVersion: '2.0.5' },
+        ],
+      })
+    }
+    if (request.method === 'GET' && url.pathname === '/dsh-market/updates') {
+      return send(response, 200, { updates: updates() })
+    }
+    if (request.method === 'POST' && url.pathname === '/dsh-market/update') {
+      let raw = ''
+      request.on('data', (chunk) => { raw += chunk })
+      request.on('end', () => {
+        const body = JSON.parse(raw === '' ? '{}' : raw)
+        market.posts.push(body)
+        if (body.eligibleVersion !== market.eligible) {
+          return send(response, 409, { staleTarget: true, error: '当前最新版仍在等待期' })
+        }
+        send(response, 200, { ok: true, version: market.eligible, activation: { 'aa-plugin': { state: 'restart' } }, hot: false, needsRefresh: true, compatibility: { rollbackId: 'rb-1' } })
+      })
+      return undefined
+    }
+    return send(response, 404, { error: 'not found' })
+  })
+  return new Promise((resolve) => {
+    server.listen(0, '127.0.0.1', () => {
+      resolve({ market, base: `http://127.0.0.1:${server.address().port}`, close: () => new Promise((done) => server.close(done)) })
+    })
+  })
+}
+{
+  const host = await makeInternalMarket()
+  const run = (state) => runRound({ base: host.base, cfg, state, sleep: async () => {}, now: Date.now })
+  const first = await run({})
+  equal('internal round outcomes', first.results.map((entry) => [entry.name, entry.outcome]), [
+    ['aa-plugin', 'updated'],
+    ['bb-plugin', 'held'],
+  ])
+  equal('internal round installed the mature target', first.results[0].to, '1.0.1')
+  equal('internal round restart flag', first.results[0].restartRequired, true)
+  equal('internal round hold carries the maturity time', first.results[1].until, '2026-12-20T00:00:00.000Z')
+  equal('internal round posted the pin only', host.market.posts, [{ name: 'aa-plugin', eligibleVersion: '1.0.1' }])
+  check('held package is not cooled down', Object.keys(first.cooldown).length === 0, first.cooldown)
+  check('internal round counted the hold', first.held === 1, first.held)
+
+  // The market re-resolved its target between the list and the click.
+  host.market.listedEligible = '1.0.1'
+  host.market.eligible = '0.9.9'
+  const stale = await run(first)
+  equal('stale pin is a hold', stale.results.map((entry) => [entry.name, entry.outcome]), [['aa-plugin', 'held'], ['bb-plugin', 'held']])
+  equal('stale pin code', stale.results[0].code, 'TARGET_HELD')
+  check('stale pin is not cooled down', Object.keys(stale.cooldown).length === 0, stale.cooldown)
+  await host.close()
+}
+
+// The restart gate: only when asked for, only while every Agent is idle.
+{
+  const base = { enabled: true, requireIdleAgents: true, inventory: [{ id: 'a', status: 'idle' }, { id: 'b', status: 'waiting' }], lastRequestedAt: null, now: Date.parse('2026-12-10T10:00:00Z') }
+  equal('restart off by config', restartDecision({ ...base, enabled: false }).reason, 'disabled')
+  equal('restart allowed when idle', restartDecision(base).allowed, true)
+  equal('restart blocked by a running Agent', restartDecision({ ...base, inventory: [{ id: 'a', status: 'running' }] }), { allowed: false, reason: 'agents-running', agents: 1 })
+  equal('restart needs an inventory', restartDecision({ ...base, inventory: null }).reason, 'inventory-unavailable')
+  equal('idle check can be waived', restartDecision({ ...base, inventory: null, requireIdleAgents: false }).allowed, true)
+  const recently = new Date(base.now - 60_000).toISOString()
+  equal('restart has a ten-minute floor', restartDecision({ ...base, lastRequestedAt: recently }).reason, 'recently-restarted')
+  const longAgo = new Date(base.now - 11 * 60_000).toISOString()
+  equal('restart allowed after the floor', restartDecision({ ...base, lastRequestedAt: longAgo }).allowed, true)
 }
 
 if (failures.length === 0) {

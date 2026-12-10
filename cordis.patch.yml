@@ -16,8 +16,14 @@
         intervalMinutes: 180
         startDelaySeconds: 45
         maxPerRound: 10
-        force: true
+        force: false
         retryAfterMinutes: 360
         operationTimeoutMinutes: 20
         marketBase: ''
-        exclude: []
+        exclude:
+          - dshmarket
+          - dsh-plugin-auto-updater
+        restartWhenIdle: false
+        restartDelaySeconds: 20
+        restartRequireIdleAgents: true
+        restartCommand: ''
