@@ -63,6 +63,7 @@ dsh plugin --profile desktop add file:D:/path/to/dsh-plugin-auto-updater
 | `operationTimeoutMinutes` | `20` | 单个更新最长跟多久 |
 | `marketBase` | `''` | 留空 = 用本进程 webServer 的端口（推荐） |
 | `exclude` | `['dshmarket', 'dsh-plugin-auto-updater']` | 精确名、`@scope/*`、`foo*` 都支持；两个默认项始终保留 |
+| `pauseWhileAgentsRun` | `true` | 任何 Agent 在跑时整轮暂停安装（仍报告有哪些可更新），下个周期再装 |
 | `restartWhenIdle` | `false` | 更新需要重启、且没有 Agent 在跑时，自动重启 DSH |
 | `restartDelaySeconds` | `20` | 决定重启后留给界面的时间 |
 | `restartRequireIdleAgents` | `true` | 有任何 Agent `running` 就不重启 |
@@ -81,6 +82,13 @@ dsh plugin --profile desktop add file:D:/path/to/dsh-plugin-auto-updater
 | 回退路径 | `POST /dsh-market/api/v1/updates` | 宿主没提供上面两个内部路由时（例如纯 `dsh web` 部署）才用 |
 
 市场页面显示「有新版本」但新版本还在发布龄等待期时，插件会把它标成 `held` 并记下成熟时间，**不写失败冷却**，到点后的第一轮自然装上。`force` 只作用于回退路径：公开 v1 不转发 `eligibleVersion`，`force: true` 会把市场唯一的目标钉掐掉，所以默认关闭。
+
+## 有工作任务时暂停更新
+
+`pauseWhileAgentsRun: true`（默认）时，每轮开始先看宿主 `ctx.get('agents')`：只要有 Agent 是 `running`，这一轮**不发起任何安装**，只在状态和日志里记下「有几个更新在等」，下个周期再看。这样替换插件代码不会发生在正在执行的任务中途。
+
+- 暂停不写失败冷却，所以任务结束后下一个周期照常装，不会因为「暂停」被罚等 6 小时；
+- 想不暂停可设 `false`；宿主没有 `agents` 服务时无法证明有任务，按「可以更新」处理（配合重启开关时则相反，见下节）。
 
 ## 空闲时自动重启
 
@@ -109,10 +117,11 @@ dsh plugin --profile desktop add file:D:/path/to/dsh-plugin-auto-updater
 - 状态（上轮结果 + 失败冷却表）：`~/.dsh/auto-updater/state.json`
 - 设置（间隔）：`~/.dsh/auto-updater/settings.json`
 - 代码：`lib/core.js`（纯逻辑、可测）、`lib/prefs.js`（间隔选项与读写）、`lib/page.js` + `lib/routes.js`（设置页与 JSON API）、`lib/index.js`（cordis 接线、定时器、状态工具）、`client/client.js`（设置界面的前端半侧，免构建）
-- 测试：`node test/smoke.mjs`（对假市场跑真实请求形状，38 项检查）、`node test/routes.mjs`（起真 HTTP 服务打三个端点，13 项检查）
+- 测试：`node test/smoke.mjs`（对假市场跑真实请求形状，44 项检查）、`node test/routes.mjs`（起真 HTTP 服务打三个端点，13 项检查）
 
 ## 行为细节
 
+- 有 Agent 正在运行时整轮暂停安装（`pauseWhileAgentsRun`），不做任何替换。
 - 市场同一时刻只允许一个安装操作，所以是**串行**的：拿到 `OPERATION_BUSY` 就停本轮、剩下的等下一轮，不会猛敲。
 - 更新完市场会告诉 `restartRequired`；需要重启才能跑新代码的会在日志里标出来，`restartWhenIdle` 打开时随后自动重启。
 - 失败的包进入冷却（默认 6 小时），不再每轮重试；冷却表在 `state.json` 里，可以手工删。发布龄等待（`held`）不算失败，不写冷却。
@@ -127,7 +136,7 @@ dsh plugin --profile desktop add file:D:/path/to/dsh-plugin-auto-updater
 ## 开发
 
 ```bash
-npm test          # smoke（38 项）+ routes（13 项），不需要 DSH 宿主
+npm test          # smoke（44 项）+ routes（13 项），不需要 DSH 宿主
 ```
 
 ## 许可

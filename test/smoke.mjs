@@ -276,6 +276,21 @@ function makeInternalMarket() {
   await host.close()
 }
 
+// While an Agent is mid-turn nothing is installed: the round reports what is
+// due and the next cycle picks it up, without spending a cooldown.
+{
+  const host = await makeMarket()
+  const events = []
+  const report = await runRound({ base: host.base, cfg, state: {}, log: (event) => events.push(event), sleep: async () => {}, now: Date.now, busy: 'agents-running' })
+  equal('paused round outcomes', report.results.map((entry) => entry.outcome), ['paused', 'paused', 'paused'])
+  equal('paused round reason', report.paused, 'agents-running')
+  equal('paused round installs nothing', host.market.posts.length, 0)
+  check('paused round writes no cooldown', Object.keys(report.cooldown).length === 0, report.cooldown)
+  check('paused round is logged', events.some((event) => event.event === 'round.paused' && event.reason === 'agents-running'))
+  check('paused round cannot request a restart', report.restartRequired === undefined, report.restartRequired)
+  await host.close()
+}
+
 // The restart gate: only when asked for, only while every Agent is idle.
 {
   const base = { enabled: true, requireIdleAgents: true, inventory: [{ id: 'a', status: 'idle' }, { id: 'b', status: 'waiting' }], lastRequestedAt: null, now: Date.parse('2026-12-10T10:00:00Z') }

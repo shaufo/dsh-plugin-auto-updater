@@ -23,6 +23,7 @@
         exclude:
           - dshmarket
           - dsh-plugin-auto-updater
+        pauseWhileAgentsRun: true
         restartWhenIdle: false
         restartDelaySeconds: 20
         restartRequireIdleAgents: true
