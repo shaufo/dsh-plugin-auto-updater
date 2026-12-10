@@ -93,6 +93,16 @@ dsh plugin --profile desktop add file:D:/path/to/dsh-plugin-auto-updater
 
 安全边界：宿主没有 `agents` 服务（无法证明空闲）时默认**不重启**；需要强制可把 `restartRequireIdleAgents` 设成 `false`。重启会结束所有窗口会话，所以这个开关默认关闭。
 
+在 profile 层单独打开（不用改包里的默认值），写进 `~/.dsh/profiles/<profile>/cordis.patch.yml`：
+
+```yaml
+- id: auto-updater
+  name: dsh-plugin-auto-updater
+  config:
+    restartWhenIdle: true
+```
+
+
 ## 文件
 
 - 日志（每轮、每个包一行 NDJSON）：`~/.dsh/auto-updater/log.ndjson`
