@@ -44,7 +44,7 @@ const ctx = {
 }
 
 const entry = await import(pathToFileURL(join(root, 'lib', 'index.js')).href)
-entry.apply(ctx, { intervalMinutes: 180, startDelaySeconds: 3600, onStart: true, marketBase: 'http://127.0.0.1:1' })
+entry.apply(ctx, { intervalMinutes: 180, startDelaySeconds: 3600, onStart: true })
 // prefs load is a microtask chain; give it a turn before reloading later.
 await new Promise((resolve) => setTimeout(resolve, 30))
 
@@ -98,7 +98,7 @@ check('unknown path is 404', missing.status === 404)
 // A fresh mount with the same DSH_HOME must prefer the saved preference.
 routeHandler = null
 for (const dispose of disposers) dispose()
-entry.apply({ ...ctx, effect: (fn) => { const cleanup = fn(); disposers.push(cleanup); return () => {} } }, { intervalMinutes: 180, startDelaySeconds: 3600, onStart: true, marketBase: 'http://127.0.0.1:1' })
+entry.apply({ ...ctx, effect: (fn) => { const cleanup = fn(); disposers.push(cleanup); return () => {} } }, { intervalMinutes: 180, startDelaySeconds: 3600, onStart: true })
 await new Promise((resolve) => setTimeout(resolve, 30))
 result = await getJson('/api/settings')
 check('saved interval wins after reload', result.body.intervalMinutes === 1440 && result.body.intervalLabel === '1 天')

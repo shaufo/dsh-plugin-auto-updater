@@ -1,7 +1,7 @@
 {
   "name": "dsh-plugin-auto-updater",
-  "version": "0.2.2",
-  "description": "Timed plugin auto-updates for a DeepSeek Harness profile, driven by dsh-market's public update API, with an in-app interval setting",
+  "version": "0.3.0",
+  "description": "Timed plugin auto-updates for a DeepSeek Harness profile, driven by the host's in-process plugin manager, with an in-app interval setting",
   "type": "module",
   "main": "./lib/index.js",
   "exports": {
@@ -33,8 +33,7 @@
     "dsh",
     "deepseek-harness",
     "plugin",
-    "auto-update",
-    "dsh-market"
+    "auto-update"
   ],
   "license": "MIT",
   "author": "shaufo",

@@ -109,7 +109,7 @@ window.__ModuleLoader__.load({
       var data = view.data
       var children = [
         h('div', { key: 'title', style: LABEL }, '检查间隔'),
-        h('div', { key: 'hint', style: HINT }, '每隔多久问一次插件市场有没有新版本。保存后立即生效，不用重启。'),
+        h('div', { key: 'hint', style: HINT }, '每隔多久通过插件管理器检查一次已装插件的新版本。保存后立即生效，不用重启。'),
         h('div', { key: 'row', style: { display: 'flex', gap: '10px', alignItems: 'center', flexWrap: 'wrap' } },
           h('select', {
             value: value,
@@ -124,7 +124,7 @@ window.__ModuleLoader__.load({
         ),
         h('div', { key: 'meta', style: HINT },
           '当前：每 ' + data.intervalLabel + ' · ' + (data.autoApply ? '自动安装' : '只报告') +
-          (data.force ? ' · 忽略发布龄等待' : '') + ' · 每轮最多 ' + data.maxPerRound + ' 个'),
+          ' · 只取发布超过 ' + data.releaseAgeMinutes + ' 分钟的稳定版 · 每轮最多 ' + data.maxPerRound + ' 个'),
         h('div', { key: 'last', style: HINT }, '上次轮次：' + describe(data.lastRound)),
         h('div', { key: 'log', style: HINT }, '日志：' + data.logPath),
       ]

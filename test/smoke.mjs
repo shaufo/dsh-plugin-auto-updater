@@ -1,121 +1,16 @@
 /**
- * Smoke test for the update round, against a fake market.
+ * Smoke test for the update round, against a fake in-process plugin manager.
  *
  *   node test/smoke.mjs
  *
- * The fake speaks the same three endpoints the real dsh-market v1 API serves,
- * so request shapes, polling, cooldown and queue behaviour are exercised
- * without installing anything.
+ * The fake mirrors the host plugin-manager service shape: listBundles(),
+ * listVersions(name) and updateBundle(name, version, options). Nothing is
+ * installed and no host is needed.
  */
-import { createServer } from 'node:http'
-import { restartDecision, runRound } from '../lib/core.js'
+import { excludeHit, restartDecision, runRound, selectTarget } from '../lib/core.js'
 
-const targets = {
-  'aa-plugin': { to: '1.0.1', result: 'ok', restartRequired: true },
-  'bb-plugin': { to: '2.0.1', result: 'fail', code: 'RELEASE_TOO_FRESH', message: 'the newest release is still inside its release-age hold' },
-  '@scope/dd': { to: '4.0.1', result: 'ok', restartRequired: false },
-}
-
-function makeMarket() {
-  const installed = { 'aa-plugin': '1.0.0', 'bb-plugin': '2.0.0', '@scope/dd': '4.0.0' }
-  const operations = new Map()
-  const market = { posts: [], polls: 0, busy: false, installed }
-  const packages = () => Object.entries(targets)
-    .filter(([packageName, target]) => installed[packageName] !== target.to)
-    .map(([packageName]) => ({ name: packageName, source: 'npm', installedVersion: installed[packageName], latestVersion: targets[packageName].to }))
-  const send = (response, status, payload) => {
-    response.writeHead(status, { 'content-type': 'application/json' })
-    response.end(JSON.stringify(payload))
-  }
-  const server = createServer((request, response) => {
-    const url = new URL(request.url ?? '/', 'http://127.0.0.1')
-    if (request.method === 'GET' && url.pathname === '/dsh-market/api/v1/updates/summary') {
-      return send(response, 200, { schema: 'v1', checked: 5, updatable: packages().length, packages: packages() })
-    }
-    if (request.method === 'POST' && url.pathname === '/dsh-market/api/v1/updates') {
-      let raw = ''
-      request.on('data', (chunk) => { raw += chunk })
-      request.on('end', () => {
-        const body = JSON.parse(raw === '' ? '{}' : raw)
-        market.posts.push(body)
-        if (market.busy) {
-          return send(response, 409, {
-            schema: 'v1',
-            error: 'another public update operation is already running',
-            failure: { code: 'OPERATION_BUSY', message: 'another public update operation is already running', retryable: true },
-          })
-        }
-        const target = targets[body.packageName]
-        if (target === undefined) {
-          return send(response, 404, {
-            schema: 'v1',
-            error: 'plugin is not installed',
-            failure: { code: 'PLUGIN_NOT_INSTALLED', message: 'plugin is not installed', retryable: false },
-          })
-        }
-        const operationId = `op-${operations.size + 1}`
-        operations.set(operationId, { operationId, packageName: body.packageName, state: 'running', polls: 0 })
-        send(response, 202, {
-          schema: 'v1',
-          operation: {
-            operationId,
-            packageName: body.packageName,
-            state: 'running',
-            installedVersion: installed[body.packageName],
-            failure: null,
-            outcome: { restartRequired: false, refreshRequired: false, rollback: { available: false } },
-          },
-        })
-      })
-      return undefined
-    }
-    if (request.method === 'GET' && url.pathname === '/dsh-market/api/v1/operations') {
-      const operation = operations.get(url.searchParams.get('operationId') ?? '')
-      if (operation === undefined) return send(response, 404, { schema: 'v1', error: 'operation not found in this host process' })
-      market.polls += 1
-      operation.polls += 1
-      const target = targets[operation.packageName]
-      if (operation.polls < 2) {
-        return send(response, 200, { schema: 'v1', operation: { operationId: operation.operationId, packageName: operation.packageName, state: 'running' } })
-      }
-      if (target.result === 'ok') {
-        installed[operation.packageName] = target.to
-        return send(response, 200, {
-          schema: 'v1',
-          operation: {
-            operationId: operation.operationId,
-            packageName: operation.packageName,
-            state: 'succeeded',
-            installedVersion: target.to,
-            failure: null,
-            outcome: { restartRequired: target.restartRequired, refreshRequired: false, rollback: { available: true, state: 'available' } },
-          },
-        })
-      }
-      return send(response, 200, {
-        schema: 'v1',
-        operation: {
-          operationId: operation.operationId,
-          packageName: operation.packageName,
-          state: 'failed',
-          installedVersion: installed[operation.packageName],
-          failure: { code: target.code, message: target.message, retryable: true },
-          outcome: { restartRequired: false, refreshRequired: false, rollback: { available: false } },
-        },
-      })
-    }
-    return send(response, 404, { error: 'not found' })
-  })
-  return new Promise((resolve) => {
-    server.listen(0, '127.0.0.1', () => {
-      resolve({
-        market,
-        base: `http://127.0.0.1:${server.address().port}`,
-        close: () => new Promise((done) => server.close(done)),
-      })
-    })
-  })
-}
+const NOW = Date.parse('2026-12-15T12:00:00.000Z')
+const hoursAgo = (n) => new Date(NOW - n * 60 * 60_000).toISOString()
 
 let passed = 0
 const failures = []
@@ -131,167 +26,299 @@ function equal(label, actual, expected) {
   check(label, JSON.stringify(actual) === JSON.stringify(expected), { actual, expected })
 }
 
+function version(overrides) {
+  return { tags: [], prerelease: false, bundle: true, ...overrides }
+}
+
+function bundle(name, versionValue, extra = {}) {
+  return { name, availability: 'profile', installed: true, version: versionValue, update: 'registry', enabled: true, source: name, ...extra }
+}
+
+function makeManager({ bundles, versions, failure = null, installedVersionAfter = null, delayMs = 0 } = {}) {
+  const manager = {
+    calls: [],
+    bundles: bundles.map((entry) => ({ ...entry })),
+    async listBundles() {
+      manager.calls.push({ op: 'listBundles' })
+      return manager.bundles.map((entry) => ({ ...entry }))
+    },
+    async listVersions(name, options) {
+      manager.calls.push({ op: 'listVersions', name, options })
+      const answer = typeof versions === 'function' ? versions(name) : versions?.[name]
+      if (answer instanceof Error) throw answer
+      return answer
+    },
+    async updateBundle(name, versionValue, options) {
+      manager.calls.push({ op: 'updateBundle', name, version: versionValue, options })
+      if (delayMs > 0) await new Promise((resolve) => setTimeout(resolve, delayMs))
+      if (failure !== null) {
+        const result = typeof failure === 'function' ? failure(name, versionValue) : failure
+        return { from: '?', to: versionValue, step: 'install', result }
+      }
+      if (installedVersionAfter !== null) {
+        const row = manager.bundles.find((entry) => entry.name === name)
+        if (row !== undefined) row.version = installedVersionAfter
+      }
+      return { from: versionValue, to: versionValue, step: 'install', result: { changed: true, application: 'restart-required', stage: 'install', target: name, version: versionValue, restartReason: 'no-hmr' } }
+    },
+  }
+  return manager
+}
+
 const cfg = {
   autoApply: true,
-  force: true,
-  maxPerRound: 2,
+  maxPerRound: 10,
   retryAfterMinutes: 60,
-  operationTimeoutMinutes: 5,
-  exclude: ['cc-*'],
-  marketBase: '',
+  releaseAgeMinutes: 1440,
+  exclude: ['dsh-market', 'dsh-plugin-auto-updater'],
+  pauseWhileAgentsRun: true,
 }
 
-// Round 1: two applies (one success, one failure), one deferred by maxPerRound,
-// one excluded by the wildcard.
+// --- excludeHit ---
+equal('exclude exact', excludeHit('dshmarket', ['dshmarket']), true)
+equal('exclude case-insensitive', excludeHit('DSHMarket', ['dshmarket']), true)
+equal('exclude scope glob', excludeHit('@copyLeе/dsh-computer-use', ['@copylee/*']), false)
+equal('exclude scope star', excludeHit('@copylee/dsh-computer-use', ['@copylee/*']), true)
+equal('exclude trailing star', excludeHit('dsh-free-search', ['dsh-free-*']), true)
+equal('exclude non-match', excludeHit('other-plugin', ['dsh-free-*']), false)
+
+// --- selectTarget ---
 {
-  const host = await makeMarket()
-  const events = []
-  const run = (state) => runRound({ base: host.base, cfg, state, log: (event) => events.push(event), sleep: async () => {}, now: Date.now })
-  const first = await run({})
-  equal('round 1 checked', first.checked, 5)
-  equal('round 1 candidates', first.updatable, 3)
-  equal('round 1 outcomes', first.results.map((entry) => [entry.name, entry.outcome]), [
-    ['aa-plugin', 'updated'],
-    ['bb-plugin', 'failed'],
-    ['@scope/dd', 'deferred'],
-  ])
-  equal('round 1 installed version', first.results[0].to, '1.0.1')
-  equal('round 1 restart flag', first.results[0].restartRequired, true)
-  equal('round 1 failure code', first.results[1].code, 'RELEASE_TOO_FRESH')
-  check('round 1 cools down the failed package', typeof first.cooldown['bb-plugin'] === 'string', first.cooldown)
-  check('round 1 leaves the success alone', first.cooldown['aa-plugin'] === undefined, first.cooldown)
-  check('round 1 posts force:true', host.market.posts.every((body) => body.force === true), host.market.posts)
-  equal('round 1 posted packages', host.market.posts.map((body) => body.packageName), ['aa-plugin', 'bb-plugin'])
-  check('round 1 logged a summary', events.some((event) => event.event === 'round.summary'))
-  check('round 1 logged a completion', events.some((event) => event.event === 'round.done'))
-
-  // Round 2: the cooled package is skipped without a request; the deferred one runs.
-  const postedBefore = host.market.posts.length
-  const second = await run(first)
-  equal('round 2 outcomes', second.results.map((entry) => [entry.name, entry.outcome]), [
-    ['bb-plugin', 'cooldown'],
-    ['@scope/dd', 'updated'],
-  ])
-  equal('round 2 posted only the deferred package', host.market.posts.length, postedBefore + 1)
-  equal('round 2 posted package', host.market.posts.at(-1).packageName, '@scope/dd')
-  await host.close()
+  const versions = [
+    version({ version: '1.2.0', publishedAt: hoursAgo(1) }),
+    version({ version: '1.1.0', publishedAt: hoursAgo(30) }),
+    version({ version: '1.0.0', publishedAt: hoursAgo(100) }),
+  ]
+  const picked = selectTarget(versions, NOW, 1440)
+  equal('selectTarget skips the release still inside the age window', picked.target?.version, '1.1.0')
+  equal('selectTarget reports when the held version matures', picked.holdUntil, new Date(Date.parse(hoursAgo(1)) + 1440 * 60_000).toISOString())
+  const off = selectTarget(versions, NOW, 0)
+  equal('release age 0 takes the newest', off.target?.version, '1.2.0')
+  equal('release age 0 has no hold', off.holdUntil, null)
+  const allHeld = selectTarget([version({ version: '2.0.0', publishedAt: hoursAgo(2) })], NOW, 1440)
+  equal('all inside window is a hold', allHeld.target, null)
+  check('hold carries an until', typeof allHeld.holdUntil === 'string', allHeld.holdUntil)
 }
-
-// Round 3: the market is busy — the queue stops instead of hammering it.
 {
-  const host = await makeMarket()
-  host.market.busy = true
-  const state = await runRound({ base: host.base, cfg, state: {}, sleep: async () => {}, now: Date.now })
-  equal('busy round outcomes', state.results.map((entry) => entry.outcome), ['busy', 'deferred', 'deferred'])
-  check('busy is not cooled down', Object.keys(state.cooldown).length === 0, state.cooldown)
-
-  // Report-only mode never posts.
-  const postedBefore = host.market.posts.length
-  const dry = await runRound({ base: host.base, cfg: { ...cfg, autoApply: false }, state: {}, sleep: async () => {}, now: Date.now })
-  equal('report-only offers all candidates', dry.results.map((entry) => entry.outcome), ['offered', 'offered', 'offered'])
-  equal('report-only posts nothing', host.market.posts.length, postedBefore)
-  host.market.busy = false
-  await host.close()
+  const skipped = [
+    version({ version: '3.0.0', prerelease: true, publishedAt: hoursAgo(500) }),
+    version({ version: '2.1.0', bundle: false, publishedAt: hoursAgo(500) }),
+    version({ version: '2.0.0', deprecated: 'use 1.x', publishedAt: hoursAgo(500) }),
+    version({ version: '1.9.0', incompatible: { reason: 'host too old' }, publishedAt: hoursAgo(500) }),
+    version({ version: '1.8.0', publishedAt: undefined }),
+    version({ version: '1.7.0', publishedAt: hoursAgo(500) }),
+  ]
+  equal('prerelease/non-bundle/deprecated/incompatible/no-date skipped', selectTarget(skipped, NOW, 1440).target?.version, '1.7.0')
 }
 
-// Round 4: no port and no override is an error, not a crash.
+// --- manager unavailable / listing failure ---
 {
-  const offline = await runRound({ base: '', cfg, state: {}, sleep: async () => {}, now: Date.now })
-  check('missing base is reported', typeof offline.error === 'string' && offline.error.includes('no market base url'), offline.error)
-  const unreachable = await runRound({ base: 'http://127.0.0.1:1', cfg, state: {}, sleep: async () => {}, now: Date.now })
-  check('unreachable market is reported', typeof unreachable.error === 'string' && unreachable.error.startsWith('summary failed'), unreachable.error)
+  const missing = await runRound({ manager: null, cfg, state: {}, now: () => NOW })
+  equal('no manager is reported', missing.error, 'pluginManager service unavailable')
+  const bad = makeManager({ bundles: [], versions: {}, failure: null })
+  bad.listBundles = async () => { throw new Error('boom') }
+  const broken = await runRound({ manager: bad, cfg, state: {}, now: () => NOW })
+  check('listing failure is reported', broken.error.startsWith('could not list plugins: boom'), broken.error)
 }
 
-// Round 5: the internal market routes. A package with a mature target installs
-// exactly that version; a held package is reported and never cooled down; a
-// stale pin comes back as a hold, not a failure.
-function makeInternalMarket() {
-  const market = { posts: [], eligible: '1.0.1', listedEligible: '1.0.1' }
-  const updates = () => ({
-    'aa-plugin': { latest: '1.0.3', eligibleVersion: market.listedEligible ?? market.eligible, updateAvailable: true },
-    'bb-plugin': { latest: '2.0.5', eligibleVersion: null, updateAvailable: true, heldUpdate: { latest: '2.0.5', until: '2026-12-20T00:00:00.000Z' } },
-  })
-  const send = (response, status, payload) => {
-    response.writeHead(status, { 'content-type': 'application/json' })
-    response.end(JSON.stringify(payload))
+// --- Round 1: candidates, success, restart flag, failure, cooldown, excluded ---
+{
+  const bundles = [
+    bundle('aa-plugin', '1.0.0'),
+    bundle('bb-plugin', '2.0.0'),
+    bundle('dsh-market', '1.0.0'),
+    bundle('dsh-plugin-auto-updater', '0.3.0'),
+    bundle('cc-plugin', '1.0.0', { update: 'git' }),
+    bundle('dd-plugin', '1.0.0', { installed: false }),
+    bundle('ee-official', '1.0.0', { official: true, update: undefined }),
+    { name: 'ff-no-version', availability: 'profile', installed: true },
+  ]
+  const versions = {
+    'aa-plugin': { status: 'listed', installed: '1.0.0', versions: [version({ version: '1.0.1', publishedAt: hoursAgo(30) })] },
+    'bb-plugin': { status: 'listed', installed: '2.0.0', versions: [version({ version: '2.0.1', publishedAt: hoursAgo(30) })] },
   }
-  const server = createServer((request, response) => {
-    const url = new URL(request.url ?? '/', 'http://127.0.0.1')
-    if (request.method === 'GET' && url.pathname === '/dsh-market/api/v1/updates/summary') {
-      return send(response, 200, {
-        checked: 4,
-        updatable: 2,
-        packages: [
-          { name: 'aa-plugin', source: 'npm', installedVersion: '1.0.0', latestVersion: '1.0.3' },
-          { name: 'bb-plugin', source: 'npm', installedVersion: '2.0.0', latestVersion: '2.0.5' },
-        ],
-      })
-    }
-    if (request.method === 'GET' && url.pathname === '/dsh-market/updates') {
-      return send(response, 200, { updates: updates() })
-    }
-    if (request.method === 'POST' && url.pathname === '/dsh-market/update') {
-      let raw = ''
-      request.on('data', (chunk) => { raw += chunk })
-      request.on('end', () => {
-        const body = JSON.parse(raw === '' ? '{}' : raw)
-        market.posts.push(body)
-        if (body.eligibleVersion !== market.eligible) {
-          return send(response, 409, { staleTarget: true, error: '当前最新版仍在等待期' })
-        }
-        send(response, 200, { ok: true, version: market.eligible, activation: { 'aa-plugin': { state: 'restart' } }, hot: false, needsRefresh: true, compatibility: { rollbackId: 'rb-1' } })
-      })
-      return undefined
-    }
-    return send(response, 404, { error: 'not found' })
+  const manager = makeManager({
+    bundles,
+    versions,
+    failure: (name) => name === 'bb-plugin'
+      ? { changed: false, application: 'failed', stage: 'install', target: name, error: { code: 'operation-error', diagnostic: 'pnpm failed' } }
+      : undefined,
   })
-  return new Promise((resolve) => {
-    server.listen(0, '127.0.0.1', () => {
-      resolve({ market, base: `http://127.0.0.1:${server.address().port}`, close: () => new Promise((done) => server.close(done)) })
-    })
-  })
-}
-{
-  const host = await makeInternalMarket()
-  const run = (state) => runRound({ base: host.base, cfg, state, sleep: async () => {}, now: Date.now })
-  const first = await run({})
-  equal('internal round outcomes', first.results.map((entry) => [entry.name, entry.outcome]), [
-    ['aa-plugin', 'updated'],
-    ['bb-plugin', 'held'],
-  ])
-  equal('internal round installed the mature target', first.results[0].to, '1.0.1')
-  equal('internal round restart flag', first.results[0].restartRequired, true)
-  equal('internal round hold carries the maturity time', first.results[1].until, '2026-12-20T00:00:00.000Z')
-  equal('internal round posted the pin only', host.market.posts, [{ name: 'aa-plugin', eligibleVersion: '1.0.1' }])
-  check('held package is not cooled down', Object.keys(first.cooldown).length === 0, first.cooldown)
-  check('internal round counted the hold', first.held === 1, first.held)
-
-  // The market re-resolved its target between the list and the click.
-  host.market.listedEligible = '1.0.1'
-  host.market.eligible = '0.9.9'
-  const stale = await run(first)
-  equal('stale pin is a hold', stale.results.map((entry) => [entry.name, entry.outcome]), [['aa-plugin', 'held'], ['bb-plugin', 'held']])
-  equal('stale pin code', stale.results[0].code, 'TARGET_HELD')
-  check('stale pin is not cooled down', Object.keys(stale.cooldown).length === 0, stale.cooldown)
-  await host.close()
-}
-
-// While an Agent is mid-turn nothing is installed: the round reports what is
-// due and the next cycle picks it up, without spending a cooldown.
-{
-  const host = await makeMarket()
+  // restore success path for aa-plugin: make failure return undefined only for bb
+  const originalUpdate = manager.updateBundle
+  manager.updateBundle = async (name, versionValue, options) => {
+    manager.calls.push({ op: 'updateBundle', name, version: versionValue, options })
+    if (name === 'bb-plugin') return { from: '2.0.0', to: versionValue, step: 'install', result: { changed: false, application: 'failed', stage: 'install', target: name, error: { code: 'operation-error', diagnostic: 'pnpm failed' } } }
+    return { from: '1.0.0', to: versionValue, step: 'install', result: { changed: true, application: 'restart-required', stage: 'install', target: name, version: versionValue, restartReason: 'no-hmr' } }
+  }
   const events = []
-  const report = await runRound({ base: host.base, cfg, state: {}, log: (event) => events.push(event), sleep: async () => {}, now: Date.now, busy: 'agents-running' })
-  equal('paused round outcomes', report.results.map((entry) => entry.outcome), ['paused', 'paused', 'paused'])
-  equal('paused round reason', report.paused, 'agents-running')
-  equal('paused round installs nothing', host.market.posts.length, 0)
-  check('paused round writes no cooldown', Object.keys(report.cooldown).length === 0, report.cooldown)
-  check('paused round is logged', events.some((event) => event.event === 'round.paused' && event.reason === 'agents-running'))
-  check('paused round cannot request a restart', report.restartRequired === undefined, report.restartRequired)
-  await host.close()
+  const report = await runRound({ manager, cfg, state: {}, log: (event) => events.push(event), now: () => NOW })
+  equal('round checked counts profile installed semver bundles', report.checked, 6)
+  equal('round updatable counts registry candidates after excludes', report.updatable, 2)
+  equal('round outcomes', report.results.map((entry) => [entry.name, entry.outcome]), [['aa-plugin', 'updated'], ['bb-plugin', 'failed']])
+  equal('updated version', report.results[0].to, '1.0.1')
+  equal('updated reports restartRequired', report.results[0].restartRequired, true)
+  equal('updated sets report.restartRequired (not headless)', report.restartRequired, true)
+  equal('failed code', report.results[1].code, 'operation-error')
+  equal('failed diagnostic', report.results[1].message, 'pnpm failed')
+  check('failed package is cooled down', typeof report.cooldown['bb-plugin'] === 'string', report.cooldown)
+  check('successful package is not cooled down', report.cooldown['aa-plugin'] === undefined, report.cooldown)
+  equal('update used () options', manager.calls.filter((call) => call.op === 'updateBundle').map((call) => [call.name, call.version, call.options]), [['aa-plugin', '1.0.1', {}], ['bb-plugin', '2.0.1', {}]])
+  check('logged round.summary', events.some((event) => event.event === 'round.summary'))
+  check('logged update.start', events.some((event) => event.event === 'update.start' && event.name === 'aa-plugin'))
+  check('logged round.done', events.some((event) => event.event === 'round.done'))
 }
 
-// The restart gate: only when asked for, only while every Agent is idle.
+// --- Round 2: held by release age; no cooldown; next maturity reported ---
+{
+  const bundles = [bundle('fresh-plugin', '1.0.0')]
+  const versions = {
+    'fresh-plugin': {
+      status: 'listed',
+      installed: '1.0.0',
+      versions: [
+        version({ version: '1.1.0', publishedAt: hoursAgo(1) }),
+        version({ version: '1.0.5', publishedAt: hoursAgo(2) }),
+      ],
+    },
+  }
+  const manager = makeManager({ bundles, versions })
+  const report = await runRound({ manager, cfg, state: {}, now: () => NOW })
+  equal('held outcome', report.results.map((entry) => [entry.name, entry.outcome]), [['fresh-plugin', 'held']])
+  equal('held latest version', report.results[0].latestVersion, '1.1.0')
+  equal('held until first maturity', report.results[0].until, new Date(Date.parse(hoursAgo(2)) + 1440 * 60_000).toISOString())
+  equal('held counted', report.held, 1)
+  check('held is not cooled down', report.cooldown['fresh-plugin'] === undefined, report.cooldown)
+  equal('held never calls updateBundle', manager.calls.filter((call) => call.op === 'updateBundle').length, 0)
+}
+
+// --- Round 3: packager-level release-age error is a hold, not a failure ---
+{
+  const bundles = [bundle('age-plugin', '1.0.0')]
+  const versions = { 'age-plugin': { status: 'listed', installed: '1.0.0', versions: [version({ version: '1.1.0', publishedAt: hoursAgo(30) })] } }
+  const manager = makeManager({
+    bundles,
+    versions,
+    failure: { changed: false, application: 'failed', stage: 'install', target: 'age-plugin', error: { code: 'operation-error', diagnostic: 'ERR_PNPM_NO_MATURE_MATCHING_VERSION 1.1.0 was published less than the minimumReleaseAge' } },
+  })
+  const report = await runRound({ manager, cfg, state: {}, now: () => NOW })
+  equal('release-age failure becomes held', report.results[0].outcome, 'held')
+  check('release-age hold writes no cooldown', report.cooldown['age-plugin'] === undefined, report.cooldown)
+}
+
+// --- Round 4: max per round, cooldown skip, applied outcome, cancelled, empty ---
+{
+  const bundles = [bundle('p1', '1.0.0'), bundle('p2', '1.0.0'), bundle('p3', '1.0.0'), bundle('p4', '1.0.0')]
+  const versions = {
+    p1: { status: 'listed', installed: '1.0.0', versions: [version({ version: '1.0.1', publishedAt: hoursAgo(30) })] },
+    p2: { status: 'listed', installed: '1.0.0', versions: [version({ version: '1.0.1', publishedAt: hoursAgo(30) })] },
+    p3: { status: 'listed', installed: '1.0.0', versions: [] },
+  }
+  const manager = makeManager({ bundles, versions })
+  manager.calls = []
+  const report = await runRound({
+    manager,
+    cfg: { ...cfg, maxPerRound: 2 },
+    state: { cooldown: { p4: new Date(NOW + 60_000).toISOString() } },
+    now: () => NOW,
+  })
+  equal('round outcomes with limit and cooldown', report.results.map((entry) => [entry.name, entry.outcome]), [
+    ['p1', 'updated'],
+    ['p2', 'updated'],
+    ['p3', 'deferred'],
+    ['p4', 'cooldown'],
+  ])
+  equal('deferred never listed', manager.calls.filter((call) => call.op === 'listVersions').map((call) => call.name), ['p1', 'p2'])
+  const currentRun = await runRound({
+    manager,
+    cfg,
+    state: {},
+    now: () => NOW,
+  })
+  const p3 = currentRun.results.find((entry) => entry.name === 'p3')
+  equal('empty version list is current', p3?.outcome, 'current')
+}
+
+// --- Round 5: report-only, busy pause, refusal mapping ---
+{
+  const bundles = [bundle('p1', '1.0.0'), bundle('p2', '1.0.0')]
+  const manager = makeManager({ bundles, versions: {} })
+  const dry = await runRound({ manager, cfg: { ...cfg, autoApply: false }, state: {}, now: () => NOW })
+  equal('report-only offers candidates', dry.results.map((entry) => [entry.name, entry.outcome]), [['p1', 'offered'], ['p2', 'offered']])
+  equal('report-only never calls listVersions', manager.calls.filter((call) => call.op === 'listVersions').length, 0)
+
+  const paused = await runRound({ manager, cfg, state: {}, now: () => NOW, busy: 'agents-running' })
+  equal('busy pauses candidates', paused.results.map((entry) => entry.outcome), ['paused', 'paused'])
+  equal('busy reason recorded', paused.paused, 'agents-running')
+  equal('busy never calls listVersions', manager.calls.filter((call) => call.op === 'listVersions').length, 0)
+}
+{
+  const bundles = [bundle('p1', '1.0.0'), bundle('p2', '1.0.0'), bundle('p3', '1.0.0')]
+  const versions = {
+    p1: { status: 'refused', problem: 'not-updatable', reason: 'not in a registry' },
+    p2: { status: 'refused', problem: 'network', reason: 'ETIMEDOUT' },
+    p3: { status: 'listed', installed: '1.0.0', versions: [version({ version: '1.0.1', publishedAt: hoursAgo(30) })] },
+  }
+  const manager = makeManager({ bundles, versions })
+  const report = await runRound({ manager, cfg, state: {}, now: () => NOW })
+  equal('refusal outcomes', report.results.map((entry) => [entry.name, entry.outcome]), [['p1', 'failed'], ['p2', 'failed'], ['p3', 'updated']])
+  equal('not-updatable is not retryable', report.results[0].retryable, false)
+  equal('network refusal is retryable', report.results[1].retryable, true)
+  check('network refusal is cooled down', typeof report.cooldown.p2 === 'string', report.cooldown)
+  check('not-updatable is not cooled down', report.cooldown.p1 === undefined, report.cooldown)
+}
+
+// --- Round 6: headless suppresses restart flag; restartReason carried; cancelled outcome ---
+{
+  const bundles = [bundle('p1', '1.0.0'), bundle('p2', '1.0.0')]
+  const versions = {
+    p1: { status: 'listed', installed: '1.0.0', versions: [version({ version: '1.0.1', publishedAt: hoursAgo(30) })] },
+    p2: { status: 'listed', installed: '1.0.0', versions: [version({ version: '1.0.1', publishedAt: hoursAgo(30) })] },
+  }
+  const manager = makeManager({
+    bundles,
+    versions,
+    failure: (name) => name === 'p2'
+      ? { changed: false, application: 'cancelled', stage: 'install', target: name }
+      : undefined,
+  })
+  manager.updateBundle = async (name, versionValue) => {
+    manager.calls.push({ op: 'updateBundle', name, version: versionValue })
+    if (name === 'p2') return { from: '1.0.0', to: versionValue, step: 'install', result: { changed: false, application: 'cancelled', stage: 'install', target: name } }
+    return { from: '1.0.0', to: versionValue, step: 'install', result: { changed: true, application: 'restart-required', stage: 'install', target: name, version: versionValue, restartReason: 'no-hmr' } }
+  }
+  const report = await runRound({ manager, cfg, state: {}, now: () => NOW, headless: true })
+  equal('headless keeps per-entry restartRequired', report.results[0].restartRequired, true)
+  equal('headless carries restartReason', report.results[0].restartReason, 'no-hmr')
+  equal('headless does not set report.restartRequired', report.restartRequired, undefined)
+  equal('cancelled outcome', report.results[1].outcome, 'cancelled')
+  check('cancelled does not cool down', report.cooldown.p2 === undefined, report.cooldown)
+  equal('applied counts', report.applied, 1)
+}
+{
+  const bundles = [bundle('p1', '1.0.0')]
+  const versions = { p1: { status: 'listed', installed: '1.0.0', versions: [version({ version: '1.0.1', publishedAt: hoursAgo(30) })] } }
+  const manager = makeManager({
+    bundles,
+    versions,
+    failure: { changed: true, application: 'applied', stage: 'install', target: 'p1', version: '1.0.1' },
+  })
+  const report = await runRound({ manager, cfg, state: {}, now: () => NOW })
+  equal('applied outcome is updated without restart', [report.results[0].outcome, report.results[0].restartRequired], ['updated', false])
+  equal('applied does not set report.restartRequired', report.restartRequired, undefined)
+}
+{
+  const bundles = [bundle('p1', '1.0.0')]
+  const versions = { p1: { status: 'listed', installed: '1.0.0', versions: [version({ version: '1.0.1', publishedAt: hoursAgo(30) })] } }
+  const manager = makeManager({ bundles, versions })
+  manager.updateBundle = async () => { throw new Error('pipe closed') }
+  const report = await runRound({ manager, cfg, state: {}, now: () => NOW })
+  equal('throwing updateBundle is a failed entry', report.results[0].outcome, 'failed')
+  equal('throwing updateBundle code', report.results[0].code, 'UPDATE_ERROR')
+  check('throwing updateBundle is cooled down', typeof report.cooldown.p1 === 'string', report.cooldown)
+}
+
+// --- The restart gate: only when asked for, only while every Agent is idle. ---
 {
   const base = { enabled: true, requireIdleAgents: true, inventory: [{ id: 'a', status: 'idle' }, { id: 'b', status: 'waiting' }], lastRequestedAt: null, now: Date.parse('2026-12-10T10:00:00Z') }
   equal('restart off by config', restartDecision({ ...base, enabled: false }).reason, 'disabled')
