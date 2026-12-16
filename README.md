@@ -64,11 +64,11 @@ dsh plugin --profile desktop add file:D:/path/to/dsh-plugin-auto-updater
 1. `manager.listBundles()` 看 profile 里的已装包，只处理 `update === 'registry'` 的第三方包（官方包、Git 安装包、本地目录包不动）。
 2. 对每个候选 `manager.listVersions(name)`：跳过预发布版、非 DSH bundle、已弃用、与当前宿主不兼容的版本。
 3. 只取 `publishedAt + releaseAgeMinutes <= 现在` 的稳定版中最新那个。最新版还在窗口内 → 记为 `held` 并写下最早成熟时间，**不写失败冷却**；窗口内一个都没有 → 同样 `held`。
-4. `manager.updateBundle(name, version, {})` 安装。返回 `application: 'applied' | 'restart-required'` → `updated`；`'failed'` 且错误是 pnpm 的发布龄拒绝（`NO_MATURE_MATCHING_VERSION` / `minimumReleaseAge`）→ `held`，不冷却；其他失败 → `failed` 并进入冷却；`'cancelled'` → `cancelled`。
+4. `manager.updateBundle(name, version, {})` 安装。返回 `application: 'applied' | 'restart-required'` → `updated`；`'failed'` 且错误是 pnpm 的发布龄拒绝（`NO_MATURE_MATCHING_VERSION` / `minimumReleaseAge`）→ `held`，不冷却；`'failed'` 且是宿主瞬时竞态（`HMR transactions cannot be nested`、`timed out waiting for the writer lock` 等）→ `failed` 但标记 `transient`，**不写冷却**、下一轮直接重试；其他失败 → `failed` 并进入冷却；`'cancelled'` → `cancelled`。
 
 ## 有工作任务时暂停更新
 
-`pauseWhileAgentsRun: true`（默认）时，每轮开始先看宿主 `ctx.get('agents')`：只要有 Agent 是 `running`，这一轮**不发起任何安装**，只在状态和日志里记下「有几个更新在等」，下个周期再看。
+`pauseWhileAgentsRun: true`（默认）时，每轮开始先看宿主 `ctx.get('agents')`：只要有 Agent 是 `running`，这一轮**不发起任何安装**，只在状态和日志里记下「有几个更新在等」。暂停后不会干等整个周期：最多 10 分钟（取间隔与 10 分钟的较小值）就再看一次，Agent 一空闲就能装上。手动工具 `plugin_auto_update_run` 明确要求"现在就查"，不受这个暂停限制。
 
 候选池和真正可更新是两个数：宿主给每个包的 `update` 字段只说明来源是远端仓库（`registry` / `git` / `url`），不是「有新版本」。所以在状态里 `candidates` 是候选池大小，`updatable` 才是这一轮查询版本后确认仍落后的个数；一轮没跑到的时候 `updatable` 记 0，不要读成「没有更新」。
 
@@ -101,12 +101,13 @@ dsh plugin --profile desktop add file:D:/path/to/dsh-plugin-auto-updater
 - 状态（上轮结果 + 失败冷却表）：`~/.dsh/auto-updater/state.json`
 - 设置（间隔）：`~/.dsh/auto-updater/settings.json`
 - 代码：`lib/core.js`（纯逻辑、可测）、`lib/prefs.js`（间隔选项与读写）、`lib/page.js` + `lib/routes.js`（设置页与 JSON API）、`lib/index.js`（cordis 接线、定时器、状态工具）、`client/client.js`（设置界面前端，免构建）
-- 测试：`node test/smoke.mjs`（假 pluginManager，68 项检查）、`node test/routes.mjs`（真 HTTP 服务，13 项检查）
+- 测试：`node test/smoke.mjs`（假 pluginManager，77 项检查）、`node test/routes.mjs`（真 HTTP 服务，13 项检查）
 
 ## 行为细节
 
-- 有 Agent 正在运行时整轮暂停安装（`pauseWhileAgentsRun`），不做任何替换。
-- 每轮串行安装，失败进入冷却（默认 6 小时），冷却表在 `state.json` 里，可以手工删。
+- 有 Agent 正在运行时整轮暂停安装（`pauseWhileAgentsRun`），不做任何替换；暂停期间最多每 10 分钟复查一次。手动工具 `plugin_auto_update_run` 会绕过该暂停。
+- 每轮串行安装，失败进入冷却（默认 6 小时），冷却表在 `state.json` 里，可以手工删；但宿主瞬时竞态（HMR 嵌套 / 写锁超时）不写冷却。过期冷却会在下一轮从状态里清掉，只留仍在生效的。
+- 插件被热重载（自更新或 profile 重新组合）时，`apply` 运行在 HMR 事务里；定时器创建和每轮执行都会通过 `ctx.get('hmr').executing.exit` 逃出事务上下文，否则下一次 `updateBundle` 会报 `HMR transactions cannot be nested` 并卡死自动更新。
 - 更新完 `restartRequired` 的会在日志里标出来，`restartWhenIdle` 打开时随后自动重启。
 - 旧版（≤0.2.x）依赖市场 HTTP 接口；0.3.0 起改用宿主 `pluginManager`，配置里的 `force` / `marketBase` / `operationTimeoutMinutes` 已废弃。
 

@@ -1,6 +1,6 @@
 {
   "name": "dsh-plugin-auto-updater",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "Timed plugin auto-updates for a DeepSeek Harness profile, driven by the host's in-process plugin manager, with an in-app interval setting",
   "type": "module",
   "main": "./lib/index.js",

@@ -258,6 +258,15 @@ equal('exclude non-match', excludeHit('other-plugin', ['dsh-free-*']), false)
   })
   const p3 = currentRun.results.find((entry) => entry.name === 'p3')
   equal('empty version list is current', p3?.outcome, 'current')
+
+  const expired = await runRound({
+    manager,
+    cfg,
+    state: { cooldown: { p1: new Date(NOW - 60_000).toISOString(), p2: new Date(NOW + 60_000).toISOString() } },
+    now: () => NOW,
+  })
+  check('expired cooldown is dropped from the report', expired.cooldown.p1 === undefined, expired.cooldown)
+  check('active cooldown is kept in the report', typeof expired.cooldown.p2 === 'string', expired.cooldown)
 }
 
 // --- Round 5: report-only, busy pause, refusal mapping ---
@@ -337,6 +346,36 @@ equal('exclude non-match', excludeHit('other-plugin', ['dsh-free-*']), false)
   equal('throwing updateBundle is a failed entry', report.results[0].outcome, 'failed')
   equal('throwing updateBundle code', report.results[0].code, 'UPDATE_ERROR')
   check('throwing updateBundle is cooled down', typeof report.cooldown.p1 === 'string', report.cooldown)
+}
+{
+  // Host races leave the package retryable next round instead of parked for hours.
+  const bundles = [bundle('p1', '1.0.0')]
+  const versions = { p1: { status: 'listed', installed: '1.0.0', versions: [version({ version: '1.0.1', publishedAt: hoursAgo(30) })] } }
+  const manager = makeManager({ bundles, versions })
+  manager.updateBundle = async () => {
+    throw new Error('HMR transactions cannot be nested')
+  }
+  const report = await runRound({ manager, cfg, state: {}, now: () => NOW })
+  equal('HMR nested error is failed', report.results[0].outcome, 'failed')
+  equal('HMR nested error is marked transient', report.results[0].transient, true)
+  check('HMR nested error writes no cooldown', report.cooldown.p1 === undefined, report.cooldown)
+
+  const lockManager = makeManager({ bundles, versions })
+  lockManager.updateBundle = async () => ({
+    from: '1.0.0',
+    to: '1.0.1',
+    step: 'install',
+    result: {
+      changed: false,
+      application: 'failed',
+      stage: 'install',
+      target: 'p1',
+      error: { code: 'operation-error', diagnostic: 'atomic-write: timed out waiting for the writer lock at C:\\x\\package.json.lock' },
+    },
+  })
+  const locked = await runRound({ manager: lockManager, cfg, state: {}, now: () => NOW })
+  equal('writer lock timeout is marked transient', locked.results[0].transient, true)
+  check('writer lock timeout writes no cooldown', locked.cooldown.p1 === undefined, locked.cooldown)
 }
 
 // --- The restart gate: only when asked for, only while every Agent is idle. ---
