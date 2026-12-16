@@ -47,7 +47,7 @@ dsh plugin --profile desktop add file:D:/path/to/dsh-plugin-auto-updater
 | `onStart` | `true` | 启动后跑一轮，而不只是等间隔 |
 | `startDelaySeconds` | `45` | 启动后第一轮延迟 |
 | `intervalMinutes` | `180` | 轮询间隔默认值；设置界面保存的值优先 |
-| `maxPerRound` | `10` | 每轮最多安装几个，其余顺延 |
+| `maxPerRound` | `10` | 每轮最多尝试几个；下一轮从**最久没试过**的开始，不会永远卡在列表尾部 |
 | `releaseAgeMinutes` | `1440` | 只取发布超过这么多分钟的版本（对齐 pnpm 默认 24h 窗口）；`0` 关闭 |
 | `retryAfterMinutes` | `360` | 失败的包多久后再试（冷却） |
 | `exclude` | `['dshmarket', 'dsh-plugin-auto-updater']` | 精确名、`@scope/*`、`foo*` 都支持；两个默认项始终保留 |
@@ -69,6 +69,8 @@ dsh plugin --profile desktop add file:D:/path/to/dsh-plugin-auto-updater
 ## 有工作任务时暂停更新
 
 `pauseWhileAgentsRun: true`（默认）时，每轮开始先看宿主 `ctx.get('agents')`：只要有 Agent 是 `running`，这一轮**不发起任何安装**，只在状态和日志里记下「有几个更新在等」，下个周期再看。
+
+候选池和真正可更新是两个数：宿主给每个包的 `update` 字段只说明来源是远端仓库（`registry` / `git` / `url`），不是「有新版本」。所以在状态里 `candidates` 是候选池大小，`updatable` 才是这一轮查询版本后确认仍落后的个数；一轮没跑到的时候 `updatable` 记 0，不要读成「没有更新」。
 
 - 暂停不写失败冷却，任务结束后下一个周期照常装；
 - 宿主没有 `agents` 服务时无法证明有任务，按「可以更新」处理（配合重启开关时则相反，见下节）。

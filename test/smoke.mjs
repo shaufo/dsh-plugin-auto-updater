@@ -154,7 +154,8 @@ equal('exclude non-match', excludeHit('other-plugin', ['dsh-free-*']), false)
   const events = []
   const report = await runRound({ manager, cfg, state: {}, log: (event) => events.push(event), now: () => NOW })
   equal('round checked counts profile installed semver bundles', report.checked, 6)
-  equal('round updatable counts registry candidates after excludes', report.updatable, 2)
+  equal('round candidates counts remote-sourced installs after excludes', report.candidates, 2)
+  equal('round updatable counts versions still pending after the round', report.updatable, 1)
   equal('round outcomes', report.results.map((entry) => [entry.name, entry.outcome]), [['aa-plugin', 'updated'], ['bb-plugin', 'failed']])
   equal('updated version', report.results[0].to, '1.0.1')
   equal('updated reports restartRequired', report.results[0].restartRequired, true)
@@ -167,6 +168,26 @@ equal('exclude non-match', excludeHit('other-plugin', ['dsh-free-*']), false)
   check('logged round.summary', events.some((event) => event.event === 'round.summary'))
   check('logged update.start', events.some((event) => event.event === 'update.start' && event.name === 'aa-plugin'))
   check('logged round.done', events.some((event) => event.event === 'round.done'))
+}
+
+// --- Round rotation: the per-round cap must not starve the tail of the list ---
+{
+  const bundles = [bundle('aa-plugin', '1.0.0'), bundle('bb-plugin', '1.0.0'), bundle('cc-plugin', '1.0.0')]
+  const versions = {
+    'aa-plugin': { status: 'listed', installed: '1.0.0', versions: [version({ version: '1.0.1', publishedAt: hoursAgo(30) })] },
+    'bb-plugin': { status: 'listed', installed: '1.0.0', versions: [version({ version: '1.0.1', publishedAt: hoursAgo(30) })] },
+    'cc-plugin': { status: 'listed', installed: '1.0.0', versions: [version({ version: '1.0.1', publishedAt: hoursAgo(30) })] },
+  }
+  const manager = makeManager({ bundles, versions })
+  const capped = { ...cfg, maxPerRound: 1 }
+  const tried = []
+  let state = {}
+  for (let round = 0; round < 3; round += 1) {
+    const report = await runRound({ manager, cfg: capped, state, now: () => NOW })
+    tried.push(report.results.find((entry) => entry.outcome !== 'deferred')?.name)
+    state = { attempted: report.attempted }
+  }
+  equal('cap one still reaches every package across rounds', new Set(tried).size, 3)
 }
 
 // --- Round 2: held by release age; no cooldown; next maturity reported ---
