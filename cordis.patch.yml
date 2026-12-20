@@ -16,10 +16,8 @@
         intervalMinutes: 180
         startDelaySeconds: 45
         maxPerRound: 10
-        force: false
+        releaseAgeMinutes: 1440
         retryAfterMinutes: 360
-        operationTimeoutMinutes: 20
-        marketBase: ''
         exclude:
           - dshmarket
           - dsh-plugin-auto-updater

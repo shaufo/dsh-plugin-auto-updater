@@ -48,7 +48,7 @@ dsh plugin --profile desktop add file:D:/path/to/dsh-plugin-auto-updater
 | `startDelaySeconds` | `45` | 启动后第一轮延迟 |
 | `intervalMinutes` | `180` | 轮询间隔默认值；设置界面保存的值优先 |
 | `maxPerRound` | `10` | 每轮最多尝试几个；下一轮从**最久没试过**的开始，不会永远卡在列表尾部 |
-| `releaseAgeMinutes` | `1440` | 只取发布超过这么多分钟的版本（对齐 pnpm 默认 24h 窗口）；`0` 关闭 |
+| `releaseAgeMinutes` | `1440` | 只取发布超过这么多分钟的版本（对齐 pnpm 默认 24h 窗口）；`0` 关闭。想更快可在 profile 层覆盖，如 `60` |
 | `retryAfterMinutes` | `360` | 失败的包多久后再试（冷却） |
 | `exclude` | `['dshmarket', 'dsh-plugin-auto-updater']` | 精确名、`@scope/*`、`foo*` 都支持；两个默认项始终保留 |
 | `pauseWhileAgentsRun` | `true` | 任何 Agent 在跑时整轮暂停安装（仍报告有哪些可更新），下个周期再装 |
@@ -62,8 +62,8 @@ dsh plugin --profile desktop add file:D:/path/to/dsh-plugin-auto-updater
 ## 每轮怎么选版本
 
 1. `manager.listBundles()` 看 profile 里的已装包，只处理 `update === 'registry'` 的第三方包（官方包、Git 安装包、本地目录包不动）。
-2. 对每个候选 `manager.listVersions(name)`：跳过预发布版、非 DSH bundle、已弃用、与当前宿主不兼容的版本。
-3. 只取 `publishedAt + releaseAgeMinutes <= 现在` 的稳定版中最新那个。最新版还在窗口内 → 记为 `held` 并写下最早成熟时间，**不写失败冷却**；窗口内一个都没有 → 同样 `held`。
+2. 对每个候选 `manager.listVersions(name)`：跳过预发布版、非 DSH bundle、已弃用、与当前宿主不兼容、以及不在 npm `latest` 通道上的版本（`next` / `rc` 或没有 `latest` 标签的版本不会被自动安装）。
+3. 只取 `latest` 通道中 `publishedAt + releaseAgeMinutes <= 现在` 的稳定版里最新那个。最新版还在窗口内 → 记为 `held` 并写下最早成熟时间，**不写失败冷却**；窗口内一个都没有 → 同样 `held`；只有其他通道的更新版本 → 记为 `current`。
 4. `manager.updateBundle(name, version, {})` 安装。返回 `application: 'applied' | 'restart-required'` → `updated`；`'failed'` 且错误是 pnpm 的发布龄拒绝（`NO_MATURE_MATCHING_VERSION` / `minimumReleaseAge`）→ `held`，不冷却；`'failed'` 且是宿主瞬时竞态（`HMR transactions cannot be nested`、`timed out waiting for the writer lock` 等）→ `failed` 但标记 `transient`，**不写冷却**、下一轮直接重试；其他失败 → `failed` 并进入冷却；`'cancelled'` → `cancelled`。
 
 ## 有工作任务时暂停更新
@@ -101,7 +101,7 @@ dsh plugin --profile desktop add file:D:/path/to/dsh-plugin-auto-updater
 - 状态（上轮结果 + 失败冷却表）：`~/.dsh/auto-updater/state.json`
 - 设置（间隔）：`~/.dsh/auto-updater/settings.json`
 - 代码：`lib/core.js`（纯逻辑、可测）、`lib/prefs.js`（间隔选项与读写）、`lib/page.js` + `lib/routes.js`（设置页与 JSON API）、`lib/index.js`（cordis 接线、定时器、状态工具）、`client/client.js`（设置界面前端，免构建）
-- 测试：`node test/smoke.mjs`（假 pluginManager，77 项检查）、`node test/routes.mjs`（真 HTTP 服务，13 项检查）
+- 测试：`node test/smoke.mjs`（假 pluginManager，86 项检查）、`node test/routes.mjs`（真 HTTP 服务，13 项检查）
 
 ## 行为细节
 
@@ -121,7 +121,7 @@ dsh plugin --profile desktop add file:D:/path/to/dsh-plugin-auto-updater
 ## 开发
 
 ```bash
-npm test          # smoke（68 项）+ routes（13 项），不需要 DSH 宿主
+npm test          # smoke（86 项）+ routes（13 项），不需要 DSH 宿主
 ```
 
 ## 许可

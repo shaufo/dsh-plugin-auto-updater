@@ -27,7 +27,7 @@ function equal(label, actual, expected) {
 }
 
 function version(overrides) {
-  return { tags: [], prerelease: false, bundle: true, ...overrides }
+  return { tags: ['latest'], prerelease: false, bundle: true, ...overrides }
 }
 
 function bundle(name, versionValue, extra = {}) {
@@ -109,6 +109,23 @@ equal('exclude non-match', excludeHit('other-plugin', ['dsh-free-*']), false)
     version({ version: '1.7.0', publishedAt: hoursAgo(500) }),
   ]
   equal('prerelease/non-bundle/deprecated/incompatible/no-date skipped', selectTarget(skipped, NOW, 1440).target?.version, '1.7.0')
+}
+// --- Latest-channel selection: next/untagged builds are never auto-installed ---
+{
+  const versions = [
+    version({ version: '4.17.25', tags: ['next'], publishedAt: hoursAgo(500) }),
+    version({ version: '4.17.24', tags: [], publishedAt: hoursAgo(500) }),
+    version({ version: '4.17.1', publishedAt: hoursAgo(500) }),
+  ]
+  const picked = selectTarget(versions, NOW, 1440)
+  equal('selectTarget ignores next/untagged versions', picked.target?.version, '4.17.1')
+  equal('selectTarget reports the newest latest-channel version', picked.latestVersion, '4.17.1')
+  equal('selectTarget counts skipped other-channel versions', picked.skippedChannel, 2)
+  const legacy = { version: '1.0.2', prerelease: false, bundle: true, publishedAt: hoursAgo(500) }
+  equal('entries without tags (older host) stay eligible', selectTarget([legacy], NOW, 1440).target?.version, '1.0.2')
+  const onlyNext = selectTarget([versions[0], versions[1]], NOW, 1440)
+  equal('only other-channel versions leave no target', onlyNext.target, null)
+  equal('only other-channel versions leave no latestVersion', onlyNext.latestVersion, null)
 }
 
 // --- manager unavailable / listing failure ---
@@ -211,6 +228,26 @@ equal('exclude non-match', excludeHit('other-plugin', ['dsh-free-*']), false)
   equal('held counted', report.held, 1)
   check('held is not cooled down', report.cooldown['fresh-plugin'] === undefined, report.cooldown)
   equal('held never calls updateBundle', manager.calls.filter((call) => call.op === 'updateBundle').length, 0)
+}
+
+// --- Round 2b: a package with only next-channel versions is current, not held ---
+{
+  const bundles = [bundle('thinking-plugin', '4.17.1')]
+  const versions = {
+    'thinking-plugin': {
+      status: 'listed',
+      installed: '4.17.1',
+      versions: [
+        version({ version: '4.17.25', tags: ['next'], publishedAt: hoursAgo(1) }),
+        version({ version: '4.17.24', tags: [], publishedAt: hoursAgo(2) }),
+      ],
+    },
+  }
+  const manager = makeManager({ bundles, versions })
+  const report = await runRound({ manager, cfg, state: {}, now: () => NOW })
+  equal('next-only versions are current', report.results.map((entry) => [entry.name, entry.outcome]), [['thinking-plugin', 'current']])
+  equal('next-only reports no pending update', report.updatable, 0)
+  equal('next-only never calls updateBundle', manager.calls.filter((call) => call.op === 'updateBundle').length, 0)
 }
 
 // --- Round 3: packager-level release-age error is a hold, not a failure ---
