@@ -50,14 +50,14 @@ dsh plugin --profile desktop add file:D:/path/to/dsh-plugin-auto-updater
 | `maxPerRound` | `10` | 每轮最多尝试几个；下一轮从**最久没试过**的开始，不会永远卡在列表尾部 |
 | `releaseAgeMinutes` | `1440` | 只取发布超过这么多分钟的版本（对齐 pnpm 默认 24h 窗口）；`0` 关闭。想更快可在 profile 层覆盖，如 `60` |
 | `retryAfterMinutes` | `360` | 失败的包多久后再试（冷却） |
-| `exclude` | `['dshmarket', 'dsh-plugin-auto-updater']` | 精确名、`@scope/*`、`foo*` 都支持；两个默认项始终保留 |
+| `exclude` | `['dsh-plugin-auto-updater']` | 精确名、`@scope/*`、`foo*` 都支持；本插件自己始终保留在排除表里（防止更新中重载自己） |
 | `pauseWhileAgentsRun` | `true` | 任何 Agent 在跑时整轮暂停安装（仍报告有哪些可更新），下个周期再装 |
 | `restartWhenIdle` | `false` | 更新需要重启、且没有 Agent 在跑时，自动重启 DSH |
 | `restartDelaySeconds` | `20` | 决定重启后留给界面的时间 |
 | `restartRequireIdleAgents` | `true` | 有任何 Agent `running` 就不重启 |
 | `restartCommand` | `''` | 留空 = 内置 Windows 助手；其他平台填重启命令 |
 
-想某个插件永远别被自动升：`exclude: ["dsh-free-search", "@copylee/*"]`。市场自身和本插件自己永远在排除表里。
+想某个插件永远别被自动升：`exclude: ["dsh-free-search", "@copylee/*"]`。插件市场 `dshmarket` 现在也会被自动更新；只有本插件自己永远在排除表里。如果仍想跳过市场，可以手动把它加进 `exclude`。
 
 ## 每轮怎么选版本
 

@@ -19,7 +19,6 @@
         releaseAgeMinutes: 1440
         retryAfterMinutes: 360
         exclude:
-          - dshmarket
           - dsh-plugin-auto-updater
         pauseWhileAgentsRun: true
         restartWhenIdle: false

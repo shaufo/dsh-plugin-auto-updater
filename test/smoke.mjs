@@ -7,7 +7,7 @@
  * listVersions(name) and updateBundle(name, version, options). Nothing is
  * installed and no host is needed.
  */
-import { excludeHit, restartDecision, runRound, selectTarget } from '../lib/core.js'
+import { excludeHit, mergeExclude, restartDecision, runRound, selectTarget } from '../lib/core.js'
 
 const NOW = Date.parse('2026-12-15T12:00:00.000Z')
 const hoursAgo = (n) => new Date(NOW - n * 60 * 60_000).toISOString()
@@ -81,6 +81,10 @@ equal('exclude scope glob', excludeHit('@copyLeе/dsh-computer-use', ['@copylee/
 equal('exclude scope star', excludeHit('@copylee/dsh-computer-use', ['@copylee/*']), true)
 equal('exclude trailing star', excludeHit('dsh-free-search', ['dsh-free-*']), true)
 equal('exclude non-match', excludeHit('other-plugin', ['dsh-free-*']), false)
+// --- default exclude: the market is updatable, only the updater itself is skipped ---
+equal('default exclude omits the plugin market', mergeExclude(undefined).includes('dshmarket'), false)
+equal('default exclude keeps the updater itself', mergeExclude(undefined).includes('dsh-plugin-auto-updater'), true)
+equal('default exclude keeps user entries', mergeExclude(['dsh-free-search']).includes('dsh-free-search'), true)
 
 // --- selectTarget ---
 {
